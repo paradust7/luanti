@@ -9,6 +9,8 @@
 #include <string_view>
 #include <algorithm>
 #include <cstdio>
+// upstream this: needed for mbstowcs
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cassert>
