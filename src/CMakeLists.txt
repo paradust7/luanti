@@ -504,6 +504,7 @@ set(common_SRCS
 	light.cpp
 	main.cpp
 	mainloop.cpp
+	volume_backend.cpp
 	map_settings_manager.cpp
 	map.cpp
 	mapblock.cpp
@@ -1166,4 +1167,11 @@ elseif (USE_GETTEXT)
 	endforeach()
 
 	add_custom_target(translations ALL COMMENT "mo-update" DEPENDS ${MO_FILES})
+endif()
+
+# volume_backend.cpp implements a WasmFS backend, so it needs WasmFS's
+# internal headers.
+if(EMSCRIPTEN)
+	set_source_files_properties(volume_backend.cpp PROPERTIES
+		INCLUDE_DIRECTORIES "${EMSCRIPTEN_ROOT_PATH}/system/lib/wasmfs")
 endif()

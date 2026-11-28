@@ -1,4 +1,5 @@
 #include "mainloop.h"
+#include "volume_backend.h"
 #include "porting.h" // signal_handler_killstatus
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -69,8 +70,16 @@ extern "C" {
 
     // Choose the storage backend. Must be called (exactly once) before any
     // pack is installed. Answers asynchronously with emloop_fs_ready().
+    // `mode`: 0 = memory, 1 = OPFS (one OPFS file per file), 2 = volume (one
+    // SQLite database in a single OPFS file; see volume_backend.cpp).
+    // Answers with emloop_fs_failed() instead if that storage is unusable.
     EMSCRIPTEN_KEEPALIVE
-    void emloop_init_fs(int want_opfs);
+    void emloop_init_fs(int mode);
+
+    // Reads up to `cap` bytes of `path` into `buf`. Returns the length read,
+    // or -1. For the page, which cannot see inside the volume.
+    EMSCRIPTEN_KEEPALIVE
+    int emloop_read_small_file(const char *path, char *buf, int cap);
 
     // Takes ownership of `data`, which must come from malloc().
     // Answers asynchronously with emloop_pack_installed().
@@ -344,42 +353,62 @@ static bool opfsUsableHere() {
     }) != 0;
 }
 
-static void do_init_fs(bool want_opfs) {
+// Mounts the storage the page asked for at LUANTI_ROOT, or reports why it
+// could not. There is no fallback: a player who asked for persistent storage
+// and silently got memory would lose their worlds without warning.
+static void do_init_fs(int mode) {
     // Packs are extracted relative to the working directory.
     chdir("/");
 
-    if (want_opfs) {
+    std::string error;
+    const char *kind = nullptr;
+    if (mode == 0) {
+        if (mkdir(LUANTI_ROOT, 0777) != 0 && errno != EEXIST)
+            error = std::string("could not create " LUANTI_ROOT ": ") + strerror(errno);
+        kind = "memory (not persistent)";
+    } else if (mode == 1) {
         if (!opfsUsableHere()) {
-            std::cout << "emloop_init_fs: OPFS is not available to this worker" << std::endl;
+            error = "this browser does not let workers use the origin private file system";
         } else {
             backend_t backend = wasmfs_create_opfs_backend();
-            if (!backend) {
-                std::cout << "emloop_init_fs: could not create the OPFS backend" << std::endl;
-            } else if (wasmfs_create_directory(LUANTI_ROOT, 0777, backend) != 0) {
-                std::cout << "emloop_init_fs: could not mount OPFS at " LUANTI_ROOT << std::endl;
-            } else {
-                persistent = true;
-            }
+            if (!backend)
+                error = "could not create the OPFS backend";
+            else if (wasmfs_create_directory(LUANTI_ROOT, 0777, backend) != 0)
+                error = "could not mount OPFS at " LUANTI_ROOT;
         }
+        kind = "OPFS, one file per file (persistent)";
+    } else if (mode == 2) {
+        volume_mount(LUANTI_ROOT, error);
+        kind = "a volume in OPFS (persistent)";
+    } else {
+        error = "unknown storage mode " + std::to_string(mode);
     }
 
-    if (!persistent && mkdir(LUANTI_ROOT, 0777) != 0 && errno != EEXIST) {
-        std::cout << "emloop_init_fs: could not create " LUANTI_ROOT << ": "
-                  << strerror(errno) << std::endl;
+    if (!error.empty()) {
+        std::cout << "emloop_init_fs: " << error << std::endl;
+        MAIN_THREAD_EM_ASM({
+            emloop_fs_failed(UTF8ToString($0));
+        }, error.c_str());
+        return;
     }
-
-    std::cout << "emloop_init_fs: " LUANTI_ROOT " is backed by "
-              << (persistent ? "OPFS (persistent)" : "memory (not persistent)")
-              << std::endl;
-
+    persistent = (mode != 0);
+    std::cout << "emloop_init_fs: " LUANTI_ROOT " is backed by " << kind << std::endl;
     MAIN_THREAD_EM_ASM({
         emloop_fs_ready($0);
     }, persistent ? 1 : 0);
 }
 
-void emloop_init_fs(int want_opfs) {
-    bool want = want_opfs ? true : false;
-    post([want]() { do_init_fs(want); });
+void emloop_init_fs(int mode) {
+    post([mode]() { do_init_fs(mode); });
+}
+
+int emloop_read_small_file(const char *path, char *buf, int cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    int n = (int)fread(buf, 1, cap, f);
+    fclose(f);
+    return n;
 }
 
 /////////////////////////////////////////////////////////////////////////////
