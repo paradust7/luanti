@@ -1262,6 +1262,19 @@ float CIrrDeviceSDL::getDisplayDensity() const
 void CIrrDeviceSDL::SwapWindow()
 {
 	SDL_GL_SwapWindow(Window);
+#ifdef _IRR_EMSCRIPTEN_PLATFORM_
+	// The page covers the canvas with its console until there is something on
+	// it to see. Tell it once, after the first frame has been handed over.
+	static bool first_frame_reported = false;
+	if (!first_frame_reported) {
+		first_frame_reported = true;
+		MAIN_THREAD_ASYNC_EM_ASM({
+			if (typeof irrlicht_first_frame === 'function') {
+				irrlicht_first_frame();
+			}
+		});
+	}
+#endif
 }
 
 //! pause execution temporarily
