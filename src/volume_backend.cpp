@@ -986,6 +986,17 @@ EMSCRIPTEN_KEEPALIVE void volume_print_stats()
 
 } // extern "C"
 
+double volume_file_bytes()
+{
+	if (!g_mounted || g_dead)
+		return -1;
+	const double db = devCall(DEV_SIZE, 0, nullptr, 0, 0);
+	const double journal = devCall(DEV_SIZE, 1, nullptr, 0, 0);
+	if (db < 0 || journal < 0)
+		return -1;
+	return db + journal;
+}
+
 bool volume_mount(const char *path, std::string &error)
 {
 	// The page starts the device worker; wait for it to open the files.

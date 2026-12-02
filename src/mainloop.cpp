@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -100,6 +101,18 @@ extern "C" {
     // Must not be called before emloop_fs_ready().
     EMSCRIPTEN_KEEPALIVE
     void emloop_zip_world(int id, const char *name);
+
+    // Measure what the games and worlds take, and /luanti as a whole.
+    // Answers asynchronously with emloop_disk_usage_done(), passing `id` and
+    // a JSON object:
+    //   games, worlds  [[name, bytes], ...], each a folder and all below it
+    //   total          bytes of every file below /luanti
+    //   volume         bytes the volume's files take in OPFS (volume mode),
+    //                  or -1
+    // Sizes are of the files' contents. Must not be called before
+    // emloop_fs_ready().
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_disk_usage(int id);
 }
 
 namespace emloop_private {
@@ -681,7 +694,7 @@ static bool terminalWanted(int argc, char *argv[]) {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Worlds: listing and downloading
+// Worlds: listing and downloading. Disk usage.
 /////////////////////////////////////////////////////////////////////////////
 //
 // These are asked for from the settings menu at any time once storage is up,
@@ -690,6 +703,7 @@ static bool terminalWanted(int argc, char *argv[]) {
 // of its own instead. Every storage backend can be used from any thread.
 
 #define LUANTI_WORLDS LUANTI_ROOT "/worlds"
+#define LUANTI_GAMES LUANTI_ROOT "/games"
 
 namespace {
 
@@ -894,7 +908,71 @@ void do_zip_world(int id, const std::string &name) {
     }, id, error.empty() ? nullptr : error.c_str());
 }
 
+// The bytes of every regular file at or below `path`. Symlinks are not
+// followed, so nothing is counted twice and no loop is walked forever.
+int64_t treeBytes(const std::string &path) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0)
+        return 0;
+    if (S_ISREG(st.st_mode))
+        return st.st_size;
+    if (!S_ISDIR(st.st_mode))
+        return 0;
+    int64_t total = 0;
+    for (const std::string &name : listDir(path))
+        total += treeBytes(path + "/" + name);
+    return total;
+}
+
+std::string jsonString(const std::string &s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (c < 0x20) {
+            char buf[8];
+            snprintf(buf, sizeof buf, "\\u%04x", c);
+            out += buf;
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+// [[name, bytes], ...] for each folder in `dir`.
+std::string folderSizesJson(const std::string &dir) {
+    std::string out = "[";
+    for (const std::string &name : listDir(dir)) {
+        const std::string path = dir + "/" + name;
+        if (!isDirectory(path))
+            continue;
+        if (out.size() > 1)
+            out.push_back(',');
+        out += "[" + jsonString(name) + "," + std::to_string(treeBytes(path)) + "]";
+    }
+    out.push_back(']');
+    return out;
+}
+
+void do_disk_usage(int id) {
+    const double volume = volume_file_bytes();
+    const std::string json = "{\"games\":" + folderSizesJson(LUANTI_GAMES) +
+            ",\"worlds\":" + folderSizesJson(LUANTI_WORLDS) +
+            ",\"total\":" + std::to_string(treeBytes(LUANTI_ROOT)) +
+            ",\"volume\":" + std::to_string((int64_t)volume) + "}";
+    MAIN_THREAD_EM_ASM({
+        emloop_disk_usage_done($0, UTF8ToString($1));
+    }, id, json.c_str());
+}
+
 } // namespace
+
+void emloop_disk_usage(int id) {
+    servicePost([id]() { do_disk_usage(id); });
+}
 
 void emloop_list_worlds() {
     servicePost([]() { do_list_worlds(); });

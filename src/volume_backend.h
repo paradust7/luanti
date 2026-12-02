@@ -18,4 +18,9 @@
 // volume's files. Returns true on success; otherwise `error` says why.
 bool volume_mount(const char *path, std::string &error);
 
+// The space the volume takes in OPFS, database and journal together, in bytes,
+// or -1 if no volume is mounted or the device worker could not say. Waits on
+// the device worker, so it must not be called from the page's thread.
+double volume_file_bytes();
+
 #endif
