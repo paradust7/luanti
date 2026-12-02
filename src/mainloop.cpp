@@ -137,6 +137,26 @@ extern "C" {
     void emloop_upload_world_install(int id, int replace);
     EMSCRIPTEN_KEEPALIVE
     void emloop_upload_world_discard(int id);
+
+    // Screenshots, in the screenshots folder.
+    //
+    // emloop_list_screenshots() answers with emloop_screenshots_listed(),
+    // passing the file names one per line.
+    //
+    // emloop_read_screenshot() answers with emloop_screenshot_read(id, ptr,
+    // len, error): the file's bytes, there only for the length of the call,
+    // or why they could not be had. `id` is the caller's own.
+    //
+    // emloop_delete_screenshot() answers with emloop_screenshot_deleted(id,
+    // error), error being null on success.
+    //
+    // Must not be called before emloop_fs_ready().
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_list_screenshots();
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_read_screenshot(int id, const char *name);
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_delete_screenshot(int id, const char *name);
 }
 
 namespace emloop_private {
@@ -718,7 +738,7 @@ static bool terminalWanted(int argc, char *argv[]) {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Worlds: listing, downloading and uploading. Disk usage.
+// Worlds: listing, downloading and uploading. Screenshots. Disk usage.
 /////////////////////////////////////////////////////////////////////////////
 //
 // These are asked for from the settings menu at any time once storage is up,
@@ -728,6 +748,8 @@ static bool terminalWanted(int argc, char *argv[]) {
 
 #define LUANTI_WORLDS LUANTI_ROOT "/worlds"
 #define LUANTI_GAMES LUANTI_ROOT "/games"
+// Where screenshot_path (by default "screenshots") puts them.
+#define LUANTI_SCREENSHOTS LUANTI_ROOT "/screenshots"
 
 namespace {
 
@@ -1231,7 +1253,72 @@ void do_upload_world_discard(int id) {
     }
 }
 
+bool isRegularFile(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// A screenshot name the page sent back: one of the names listed, so a
+// single path component, and a file.
+bool validScreenshot(const std::string &name) {
+    return validWorldName(name) && isRegularFile(LUANTI_SCREENSHOTS "/" + name);
+}
+
+void do_list_screenshots() {
+    std::string joined;
+    for (const std::string &name : listDir(LUANTI_SCREENSHOTS)) {
+        if (!validScreenshot(name))
+            continue;
+        joined += name;
+        joined.push_back('\n');
+    }
+    MAIN_THREAD_EM_ASM({
+        emloop_screenshots_listed(UTF8ToString($0));
+    }, joined.c_str());
+}
+
+void do_read_screenshot(int id, const std::string &name) {
+    std::string data, error;
+    if (!validScreenshot(name))
+        error = "no screenshot named " + name;
+    else if (!readWholeFile(LUANTI_SCREENSHOTS "/" + name, data))
+        error = "could not read " + name;
+    if (!error.empty())
+        std::cout << "emloop_read_screenshot: " << error << std::endl;
+    // Synchronous: the page copies the bytes out before this returns.
+    MAIN_THREAD_EM_ASM({
+        emloop_screenshot_read($0, $1, $2, $3 ? UTF8ToString($3) : null);
+    }, id, data.data(), (int)data.size(), error.empty() ? nullptr : error.c_str());
+}
+
+void do_delete_screenshot(int id, const std::string &name) {
+    std::string error;
+    if (!validScreenshot(name))
+        error = "no screenshot named " + name;
+    else if (unlink((LUANTI_SCREENSHOTS "/" + name).c_str()) != 0)
+        error = "could not delete " + name + ": " + strerror(errno);
+    if (!error.empty())
+        std::cout << "emloop_delete_screenshot: " << error << std::endl;
+    MAIN_THREAD_EM_ASM({
+        emloop_screenshot_deleted($0, $1 ? UTF8ToString($1) : null);
+    }, id, error.empty() ? nullptr : error.c_str());
+}
+
 } // namespace
+
+void emloop_list_screenshots() {
+    servicePost([]() { do_list_screenshots(); });
+}
+
+void emloop_read_screenshot(int id, const char *name) {
+    std::string screenshot(name ? name : "");
+    servicePost([id, screenshot]() { do_read_screenshot(id, screenshot); });
+}
+
+void emloop_delete_screenshot(int id, const char *name) {
+    std::string screenshot(name ? name : "");
+    servicePost([id, screenshot]() { do_delete_screenshot(id, screenshot); });
+}
 
 void emloop_upload_world_check(int id, void *data, size_t size) {
     servicePost([id, data, size]() { do_upload_world_check(id, data, size); });
