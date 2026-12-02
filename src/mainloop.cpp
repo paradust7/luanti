@@ -23,8 +23,11 @@
 #include <vector>
 #include <emsocketctl.h>
 
+#include <algorithm>
 #include <cstring>
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -83,6 +86,20 @@ extern "C" {
     // See the terminal section below.
     EMSCRIPTEN_KEEPALIVE
     void emloop_terminal_input(const char *data, int len);
+
+    // List the directories in the worlds folder. Answers asynchronously with
+    // emloop_worlds_listed(), passing their names one per line.
+    // Must not be called before emloop_fs_ready().
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_list_worlds();
+
+    // Zip up the world directory `name` (one of the names listed above).
+    // The zip is handed to the page as it is made, in pieces, through
+    // emloop_world_zip_chunk(), then emloop_world_zip_done() ends it. Both
+    // carry `id`, which is the caller's own.
+    // Must not be called before emloop_fs_ready().
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_zip_world(int id, const char *name);
 }
 
 namespace emloop_private {
@@ -661,6 +678,231 @@ static bool terminalWanted(int argc, char *argv[]) {
             return true;
     }
     return false;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Worlds: listing and downloading
+/////////////////////////////////////////////////////////////////////////////
+//
+// These are asked for from the settings menu at any time once storage is up,
+// including while the game is running. By then main's worker thread belongs to
+// the game and no longer runs the queue above, so the work is done on a thread
+// of its own instead. Every storage backend can be used from any thread.
+
+#define LUANTI_WORLDS LUANTI_ROOT "/worlds"
+
+namespace {
+
+std::mutex service_mutex;
+std::condition_variable service_cond;
+std::deque<std::function<void()>> service_queue;
+bool service_started = false;
+
+void serviceLoop() {
+    for (;;) {
+        std::function<void()> work;
+        {
+            std::unique_lock<std::mutex> lock(service_mutex);
+            service_cond.wait(lock, []() { return !service_queue.empty(); });
+            work = std::move(service_queue.front());
+            service_queue.pop_front();
+        }
+        work();
+    }
+}
+
+// Runs `work` on the service thread, one job at a time, in order.
+void servicePost(std::function<void()> work) {
+    {
+        std::lock_guard<std::mutex> lock(service_mutex);
+        service_queue.push_back(std::move(work));
+        if (!service_started) {
+            service_started = true;
+            std::thread(serviceLoop).detach();
+        }
+    }
+    service_cond.notify_one();
+}
+
+// The names in `dir`, sorted, without "." and "..".
+std::vector<std::string> listDir(const std::string &dir) {
+    std::vector<std::string> names;
+    DIR *d = opendir(dir.c_str());
+    if (!d)
+        return names;
+    while (struct dirent *ent = readdir(d)) {
+        std::string name = ent->d_name;
+        if (name == "." || name == "..")
+            continue;
+        names.push_back(name);
+    }
+    closedir(d);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+bool isDirectory(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// A world name the page sent back: a single path component, nothing that
+// would reach outside the worlds folder.
+bool validWorldName(const std::string &name) {
+    return !name.empty() && name != "." && name != ".." &&
+            name.find('/') == std::string::npos &&
+            name.find('\n') == std::string::npos;
+}
+
+void do_list_worlds() {
+    std::string joined;
+    for (const std::string &name : listDir(LUANTI_WORLDS)) {
+        // A name with a newline in it could not be told apart from two names,
+        // and Luanti never makes one.
+        if (!validWorldName(name) || !isDirectory(LUANTI_WORLDS "/" + name))
+            continue;
+        joined += name;
+        joined.push_back('\n');
+    }
+    MAIN_THREAD_EM_ASM({
+        emloop_worlds_listed(UTF8ToString($0));
+    }, joined.c_str());
+}
+
+// How much of the zip is collected before it is handed to the page. The
+// page keeps the pieces until the end, so the whole zip is never held in the
+// module's own memory.
+constexpr size_t ZIP_CHUNK = 1 << 20;
+
+struct ZipSink {
+    int id;
+    std::vector<char> buf;
+
+    void flush() {
+        if (buf.empty())
+            return;
+        // Synchronous: the page copies the bytes out before this returns.
+        MAIN_THREAD_EM_ASM({
+            emloop_world_zip_chunk($0, $1, $2);
+        }, id, buf.data(), (int)buf.size());
+        buf.clear();
+    }
+};
+
+la_ssize_t zipWrite(struct archive *, void *client, const void *data, size_t n) {
+    ZipSink *sink = static_cast<ZipSink *>(client);
+    const char *bytes = static_cast<const char *>(data);
+    sink->buf.insert(sink->buf.end(), bytes, bytes + n);
+    if (sink->buf.size() >= ZIP_CHUNK)
+        sink->flush();
+    return (la_ssize_t)n;
+}
+
+// Adds `path` on disk to the zip as `arcPath`, and everything below it if it
+// is a directory. Anything that is neither a file nor a directory is left out.
+bool zipAdd(struct archive *a, const std::string &path, const std::string &arcPath,
+        std::string &error) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+        error = "could not stat " + path + ": " + strerror(errno);
+        return false;
+    }
+    const bool dir = S_ISDIR(st.st_mode);
+    if (!dir && !S_ISREG(st.st_mode))
+        return true;
+
+    struct archive_entry *entry = archive_entry_new();
+    archive_entry_update_pathname_utf8(entry, arcPath.c_str());
+    archive_entry_set_filetype(entry, dir ? AE_IFDIR : AE_IFREG);
+    archive_entry_set_perm(entry, dir ? 0755 : 0644);
+    archive_entry_set_mtime(entry, st.st_mtime, 0);
+    if (!dir)
+        archive_entry_set_size(entry, st.st_size);
+    int r = archive_write_header(a, entry);
+    archive_entry_free(entry);
+    if (r < ARCHIVE_OK) {
+        error = "could not add " + arcPath + ": " + archive_error_string(a);
+        return false;
+    }
+
+    if (dir) {
+        for (const std::string &name : listDir(path)) {
+            if (!zipAdd(a, path + "/" + name, arcPath + "/" + name, error))
+                return false;
+        }
+        return true;
+    }
+
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        error = "could not open " + path + ": " + strerror(errno);
+        return false;
+    }
+    // A world in play may be written to while it is read. Whatever is there
+    // is taken as it is: if the file has shrunk, the zip records the size it
+    // actually got, and if it has grown, the rest is left out.
+    std::vector<char> buf(64 * 1024);
+    bool ok = true;
+    for (;;) {
+        ssize_t got = read(fd, buf.data(), buf.size());
+        if (got == 0)
+            break;
+        if (got < 0) {
+            error = "could not read " + path + ": " + strerror(errno);
+            ok = false;
+            break;
+        }
+        if (archive_write_data(a, buf.data(), (size_t)got) < 0) {
+            error = "could not add " + arcPath + ": " + archive_error_string(a);
+            ok = false;
+            break;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+void do_zip_world(int id, const std::string &name) {
+    std::string error;
+    ZipSink sink{id, {}};
+    const std::string path = LUANTI_WORLDS "/" + name;
+    if (!validWorldName(name) || !isDirectory(path)) {
+        error = "no world named " + name;
+    } else {
+        struct archive *a = archive_write_new();
+        archive_write_set_format_zip(a);
+        // Without this the end of the zip is padded out to a whole block.
+        archive_write_set_bytes_in_last_block(a, 1);
+        if (archive_write_open(a, &sink, nullptr, zipWrite, nullptr) != ARCHIVE_OK) {
+            error = std::string("could not start the zip: ") + archive_error_string(a);
+        } else {
+            // The world's own folder is the top of the zip, so that unzipping
+            // it into a worlds folder puts it in place.
+            zipAdd(a, path, name, error);
+            // Writes the central directory, which a zip cannot do without.
+            if (archive_write_close(a) != ARCHIVE_OK && error.empty())
+                error = std::string("could not finish the zip: ") + archive_error_string(a);
+        }
+        archive_write_free(a);
+    }
+    if (error.empty())
+        sink.flush();
+    else
+        std::cout << "emloop_zip_world: " << error << std::endl;
+    MAIN_THREAD_EM_ASM({
+        emloop_world_zip_done($0, $1 ? UTF8ToString($1) : null);
+    }, id, error.empty() ? nullptr : error.c_str());
+}
+
+} // namespace
+
+void emloop_list_worlds() {
+    servicePost([]() { do_list_worlds(); });
+}
+
+void emloop_zip_world(int id, const char *name) {
+    std::string worldName(name ? name : "");
+    servicePost([id, worldName]() { do_zip_world(id, worldName); });
 }
 
 /////////////////////////////////////////////////////////////////////////////
