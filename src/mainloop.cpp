@@ -6,6 +6,7 @@
 #include <emscripten/wasmfs.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -113,6 +114,29 @@ extern "C" {
     // emloop_fs_ready().
     EMSCRIPTEN_KEEPALIVE
     void emloop_disk_usage(int id);
+
+    // Uploading a world from a .zip, in two steps.
+    //
+    // First the zip is checked: it must hold one world folder (with a
+    // world.mt in it) and nothing else, apart from a __MACOSX folder, which
+    // is passed over. Takes ownership of `data`, which must
+    // come from malloc(). Answers asynchronously with
+    // emloop_upload_world_checked(id, name, exists, error): the world's name
+    // and whether a world of that name is there already, or why the zip will
+    // not do. A zip that passed is kept, under `id`, for the second step.
+    //
+    // Then emloop_upload_world_install() unpacks it into the worlds folder,
+    // replacing the world already there only if `replace` is set, and answers
+    // with emloop_upload_world_done(id, error), error being null on success.
+    // emloop_upload_world_discard() lets go of a checked zip instead.
+    //
+    // Must not be called before emloop_fs_ready().
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_upload_world_check(int id, void *data, size_t size);
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_upload_world_install(int id, int replace);
+    EMSCRIPTEN_KEEPALIVE
+    void emloop_upload_world_discard(int id);
 }
 
 namespace emloop_private {
@@ -694,7 +718,7 @@ static bool terminalWanted(int argc, char *argv[]) {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Worlds: listing and downloading. Disk usage.
+// Worlds: listing, downloading and uploading. Disk usage.
 /////////////////////////////////////////////////////////////////////////////
 //
 // These are asked for from the settings menu at any time once storage is up,
@@ -968,7 +992,258 @@ void do_disk_usage(int id) {
     }, id, json.c_str());
 }
 
+// Deletes `path`, and everything below it if it is a folder.
+bool removeTree(const std::string &path, std::string &error) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT)
+            return true;
+        error = "could not stat " + path + ": " + strerror(errno);
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        for (const std::string &name : listDir(path)) {
+            if (!removeTree(path + "/" + name, error))
+                return false;
+        }
+        if (rmdir(path.c_str()) != 0) {
+            error = "could not remove " + path + ": " + strerror(errno);
+            return false;
+        }
+    } else if (unlink(path.c_str()) != 0) {
+        error = "could not remove " + path + ": " + strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+// Zips that have been checked and wait to be installed or discarded, by the
+// page's id. Only touched on the service thread.
+struct WorldUpload {
+    void *data;
+    size_t size;
+    std::string name;
+};
+std::map<int, WorldUpload> worldUploads;
+
+// Opens a zip held in memory for reading, or returns null with `error` set.
+struct archive *openZip(void *data, size_t size, std::string &error) {
+    struct archive *a = archive_read_new();
+    archive_read_support_format_zip(a);
+    if (archive_read_open_memory(a, data, size) != ARCHIVE_OK) {
+        error = std::string("not a .zip file (") + archive_error_string(a) + ")";
+        archive_read_free(a);
+        return nullptr;
+    }
+    return a;
+}
+
+const char *entryPath(struct archive_entry *entry) {
+    const char *p = archive_entry_pathname_utf8(entry);
+    return p ? p : archive_entry_pathname(entry);
+}
+
+// What macOS adds to a zip it makes (resource forks and the like), in a
+// folder of its own beside the world. Not part of the world, so passed over.
+bool isMacMetadata(const char *path) {
+    return path && strncmp(path, "__MACOSX", 8) == 0 &&
+            (path[8] == '\0' || path[8] == '/');
+}
+
+// Checks that the zip holds one world folder and nothing else, every path in
+// it inside that folder. Sets `name` to the folder's name, or `error` to why
+// the zip will not do.
+bool checkWorldZip(void *data, size_t size, std::string &name, std::string &error) {
+    struct archive *a = openZip(data, size, error);
+    if (!a)
+        return false;
+    bool hasWorldMt = false;
+    for (;;) {
+        struct archive_entry *entry;
+        int r = archive_read_next_header(a, &entry);
+        if (r == ARCHIVE_EOF)
+            break;
+        if (r < ARCHIVE_WARN) {
+            error = std::string("the .zip file is damaged (") + archive_error_string(a) + ")";
+            break;
+        }
+        const char *p = entryPath(entry);
+        if (isMacMetadata(p))
+            continue;
+        std::string path = p ? p : "";
+        if (path.empty() || path[0] == '/' || path.find('\\') != std::string::npos) {
+            error = "the .zip file has an unusable path in it: " + path;
+            break;
+        }
+        // The parts of the path. A folder's path may end in a slash.
+        std::vector<std::string> parts;
+        size_t start = 0;
+        for (;;) {
+            size_t slash = path.find('/', start);
+            parts.push_back(path.substr(start, slash == std::string::npos ? slash : slash - start));
+            if (slash == std::string::npos)
+                break;
+            start = slash + 1;
+        }
+        if (parts.size() > 1 && parts.back().empty())
+            parts.pop_back();
+        bool bad = false;
+        for (const std::string &part : parts)
+            bad = bad || part.empty() || part == "." || part == "..";
+        if (bad || !validWorldName(parts[0])) {
+            error = "the .zip file has an unusable path in it: " + path;
+            break;
+        }
+        if (name.empty()) {
+            name = parts[0];
+        } else if (parts[0] != name) {
+            error = "the .zip file holds more than one folder (" + name +
+                    " and " + parts[0] + "); it must hold just one world";
+            break;
+        }
+        const mode_t type = archive_entry_filetype(entry);
+        if (type != AE_IFDIR && type != AE_IFREG) {
+            error = "the .zip file holds something that is not a file or folder: " + path;
+            break;
+        }
+        if (parts.size() == 1 && type != AE_IFDIR) {
+            error = "the .zip file holds a file outside of a world folder: " + path;
+            break;
+        }
+        if (parts.size() == 2 && parts[1] == "world.mt" && type == AE_IFREG)
+            hasWorldMt = true;
+    }
+    archive_read_free(a);
+    if (error.empty() && name.empty())
+        error = "the .zip file is empty";
+    if (error.empty() && !hasWorldMt)
+        error = "the folder " + name + " has no world.mt in it, so it is not a Luanti world";
+    return error.empty();
+}
+
+// Unpacks a zip that passed checkWorldZip() into the worlds folder.
+bool extractWorldZip(void *data, size_t size, std::string &error) {
+    struct archive *a = openZip(data, size, error);
+    if (!a)
+        return false;
+    struct archive *ext = archive_write_disk_new();
+    // Not ARCHIVE_EXTRACT_SECURE_SYMLINKS: its check walks the path with
+    // openat() from an opendir() of ".", which WasmFS cannot do, so every
+    // entry would fail with "Could not open". checkWorldZip() has already
+    // refused any zip with a link in it, or a path reaching outside its
+    // world folder.
+    archive_write_disk_set_options(ext, ARCHIVE_EXTRACT_SECURE_NODOTDOT);
+    for (;;) {
+        struct archive_entry *entry;
+        int r = archive_read_next_header(a, &entry);
+        if (r == ARCHIVE_EOF)
+            break;
+        if (r < ARCHIVE_WARN) {
+            error = std::string("could not read the .zip file: ") + archive_error_string(a);
+            break;
+        }
+        const char *p = entryPath(entry);
+        if (isMacMetadata(p))
+            continue;
+        const std::string path = LUANTI_WORLDS "/" + std::string(p ? p : "");
+        const bool dir = (archive_entry_filetype(entry) == AE_IFDIR);
+        archive_entry_update_pathname_utf8(entry, path.c_str());
+        // Whatever the zip says, so that a zip made elsewhere cannot leave a
+        // file the game is unable to read.
+        archive_entry_set_perm(entry, dir ? 0755 : 0644);
+        if (archive_write_header(ext, entry) < ARCHIVE_WARN) {
+            error = "could not create " + path + ": " + archive_error_string(ext);
+            break;
+        }
+        if (!dir && archive_entry_size(entry) != 0 && copy_data(a, ext) < ARCHIVE_WARN) {
+            const char *why = archive_error_string(ext);
+            if (!why)
+                why = archive_error_string(a);
+            error = "could not unpack " + path + ": " + (why ? why : "unknown error");
+            break;
+        }
+        if (archive_write_finish_entry(ext) < ARCHIVE_WARN) {
+            error = "could not finish " + path + ": " + archive_error_string(ext);
+            break;
+        }
+    }
+    archive_write_close(ext);
+    archive_write_free(ext);
+    archive_read_free(a);
+    return error.empty();
+}
+
+void do_upload_world_check(int id, void *data, size_t size) {
+    std::string name, error;
+    bool exists = false;
+    if (checkWorldZip(data, size, name, error)) {
+        struct stat st;
+        exists = (lstat((LUANTI_WORLDS "/" + name).c_str(), &st) == 0);
+        worldUploads[id] = WorldUpload{data, size, name};
+    } else {
+        free(data);
+        std::cout << "emloop_upload_world: " << error << std::endl;
+    }
+    MAIN_THREAD_EM_ASM({
+        emloop_upload_world_checked($0, $1 ? UTF8ToString($1) : null, $2,
+                                    $3 ? UTF8ToString($3) : null);
+    }, id, error.empty() ? name.c_str() : nullptr, exists ? 1 : 0,
+       error.empty() ? nullptr : error.c_str());
+}
+
+void do_upload_world_install(int id, bool replace) {
+    std::string error;
+    auto it = worldUploads.find(id);
+    if (it == worldUploads.end()) {
+        error = "the upload is no longer there";
+    } else {
+        const WorldUpload upload = it->second;
+        worldUploads.erase(it);
+        const std::string path = LUANTI_WORLDS "/" + upload.name;
+        struct stat st;
+        const bool exists = (lstat(path.c_str(), &st) == 0);
+        if (exists && !replace) {
+            error = "world " + upload.name + " already exists";
+        } else if (!exists || removeTree(path, error)) {
+            mkdir(LUANTI_WORLDS, 0755);
+            if (!extractWorldZip(upload.data, upload.size, error)) {
+                // Not half a world.
+                std::string ignored;
+                removeTree(path, ignored);
+            }
+        }
+        free(upload.data);
+        if (error.empty())
+            std::cout << "emloop_upload_world: installed world " << upload.name << std::endl;
+    }
+    if (!error.empty())
+        std::cout << "emloop_upload_world: " << error << std::endl;
+    MAIN_THREAD_EM_ASM({
+        emloop_upload_world_done($0, $1 ? UTF8ToString($1) : null);
+    }, id, error.empty() ? nullptr : error.c_str());
+}
+
+void do_upload_world_discard(int id) {
+    auto it = worldUploads.find(id);
+    if (it != worldUploads.end()) {
+        free(it->second.data);
+        worldUploads.erase(it);
+    }
+}
+
 } // namespace
+
+void emloop_upload_world_check(int id, void *data, size_t size) {
+    servicePost([id, data, size]() { do_upload_world_check(id, data, size); });
+}
+
+void emloop_upload_world_install(int id, int replace) {
+    servicePost([id, replace]() { do_upload_world_install(id, replace != 0); });
+}
+
+void emloop_upload_world_discard(int id) {
+    servicePost([id]() { do_upload_world_discard(id); });
+}
 
 void emloop_disk_usage(int id) {
     servicePost([id]() { do_disk_usage(id); });
